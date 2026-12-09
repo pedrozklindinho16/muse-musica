@@ -302,21 +302,21 @@ def _play_next(ctx):
         _now.pop(guild_id, None)
         return
     track = _queues[guild_id].popleft()
-    # FFmpegPCMAudio (PCM) + PCMVolumeTransformer: o FFmpegOpusAudio
-    # devolve audio ja em Opus e o PCMVolumeTransformer rejeita-o
-    # ("AudioSource must not be Opus encoded") - era esse o crash
-    # silencioso que deixava o !play parado em "A procurar...":
-    # a busca achava a musica em segundos, mas tocar rebentava
-    # sem nenhuma mensagem no Discord.
+    # FFmpegOpusAudio SEM PCMVolumeTransformer e SEM re-encode:
+    # o audio ja vem em Opus do yt-dlp/ffmpeg e vai direto para o
+    # Discord. A versao PCM anterior precisava da libopus para
+    # re-encodar PCM->Opus; sem ela o player falhava em silencio
+    # (o erro so ia para o callback `after`, que o ignorava) e o
+    # bot ficava com o icone verde "a falar" sem sair som nenhum.
+    # Volume via filtro do ffmpeg, aplicado ao comecar a faixa.
     src = track.get("url") or track.get("file")
+    volume = _volumes[guild_id] / 100
     try:
-        source = discord.FFmpegPCMAudio(src, **FFMPEG_OPTS) if src else None
+        source = discord.FFmpegOpusAudio(src, before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin", options=f"-vn -af volume={volume:.2f}") if src else None
         if source is None:
             _play_next(ctx)
             return
-        volume = _volumes[guild_id] / 100
-        source = discord.PCMVolumeTransformer(source, volume=volume)
-        voice.play(source, after=lambda e: _play_next(ctx))
+        voice.play(source, after=lambda e: _after_play(ctx, e))
     except Exception as exc:  # noqa: BLE001
         log.exception("Falha ao tocar %s", track.get("title"))
         _now.pop(guild_id, None)
@@ -327,6 +327,14 @@ def _play_next(ctx):
             pass
         return
     _now[guild_id] = track
+
+
+def _after_play(ctx, error):
+    # O player engole erros de reproducao aqui: regista-os para
+    # nao falhar em silencio e passa a proxima da fila.
+    if error:
+        log.error("Erro durante a reproducao: %s", error)
+    _play_next(ctx)
 
 
 async def _ensure_voice(ctx):
@@ -445,9 +453,9 @@ async def nowplaying(ctx):
 async def volume(ctx, level: int = 100):
     level = max(0, min(100, level))
     _volumes[ctx.guild.id] = level
-    if ctx.voice_client and ctx.voice_client.source:
-        ctx.voice_client.source.volume = level / 100
-    await ctx.send(f"Volume: {level}%")
+    # Com FFmpegOpusAudio o volume e um filtro do ffmpeg aplicado
+    # ao comecar a faixa, nao da para mudar a faixa atual ao vivo.
+    await ctx.send(f"Volume: {level}% (vale a partir da proxima musica)")
 
 
 @bot.command(name="join")
@@ -477,6 +485,19 @@ def main() -> int:
     if not token:
         log.error("Falta o DISCORD_TOKEN. Define a variavel de ambiente e volta a correr.")
         return 2
+    # Tenta carregar a libopus para o caso de alguma fonte PCM
+    # precisar de re-encode; o caminho principal (FFmpegOpusAudio)
+    # nao precisa dela, mas sem ela o PCM falha em silencio.
+    for _name in ("libopus.so.0", "libopus.so.1", "opus", "libopus-0"):
+        try:
+            discord.opus.load_opus(_name)
+            log.info("libopus carregada: %s", _name)
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    else:
+        log.warning("libopus nao carregada; fontes PCM podem nao tocar")
+    log.info("opus carregada: %s", discord.opus.is_loaded())
     asyncio.run(bot.start(token))
     return 0
 
