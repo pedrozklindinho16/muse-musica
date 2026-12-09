@@ -74,9 +74,9 @@ YTDL_OPTS = {
         "preferredcodec": "mp3",
         "preferredquality": "192",
     }],
-    # O IP de datacenter do Railway e marcado pelo YouTube como bot.
-    # O cliente Android costuma passar sem pedir login/cookies.
-    "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
+    # Sem player_client fixo: o yt-dlp 2026.12.06 ja ajustou os
+    # clientes padrao, e fixar clientes velhos quebra a extracao
+    # (erro new_player_ytcfg com tv_embedded, por exemplo).
 }
 FFMPEG_OPTS = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin", "options": "-vn"}
 
@@ -130,18 +130,15 @@ async def _fetch_track(query: str, requester: str) -> dict:
     loop = asyncio.get_running_loop()
 
     def _extract():
-        # Tenta primeiro com o cliente Android; se o YouTube bloquear
-        # com "Sign in to confirm you're not a bot", tenta outros clientes.
-        clients = [
-            ["android", "ios", "web"],
-            ["android_music", "android"],
-            ["tv_embedded", "web"],
-            ["web"],
-        ]
+        # Tenta primeiro com os clientes padrao do yt-dlp atual;
+        # se o YouTube bloquear, tenta so Android, depois so iOS.
+        # Nao usar tv_embedded: quebra com new_player_ytcfg.
+        attempts = [None, ["android"], ["ios"]]
         last_exc = None
-        for client in clients:
+        for client in attempts:
             opts = dict(YTDL_OPTS)
-            opts["extractor_args"] = {"youtube": {"player_client": client}}
+            if client:
+                opts["extractor_args"] = {"youtube": {"player_client": client}}
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     return ydl.extract_info(search, download=True)
