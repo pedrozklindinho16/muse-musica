@@ -295,6 +295,24 @@ async def _fetch_track(query: str, requester: str) -> dict:
     }
 
 
+class _CountingOpusAudio(discord.FFmpegOpusAudio):
+    """FFmpegOpusAudio que conta os pacotes Opus lidos, para provar
+    nos logs que o audio esta mesmo a sair do bot para o Discord
+    (e nao so o ffmpeg a correr em silencio)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.packets = 0
+
+    def read(self):
+        data = super().read()
+        if data:
+            self.packets += 1
+            if self.packets % 250 == 0:
+                log.info("Audio: %d pacotes Opus enviados (ultimo %d bytes)", self.packets, len(data))
+        return data
+
+
 def _play_next(ctx):
     guild_id = ctx.guild.id
     voice = ctx.voice_client
@@ -312,7 +330,7 @@ def _play_next(ctx):
     src = track.get("url") or track.get("file")
     volume = _volumes[guild_id] / 100
     try:
-        source = discord.FFmpegOpusAudio(src, before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin", options=f"-vn -af volume={volume:.2f}") if src else None
+        source = _CountingOpusAudio(src, before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin", options=f"-vn -af volume={volume:.2f}") if src else None
         if source is None:
             _play_next(ctx)
             return
