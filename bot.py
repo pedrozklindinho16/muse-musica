@@ -59,8 +59,11 @@ bot = commands.Bot(
 )
 
 YTDL_OPTS = {
+    # Streaming direto, sem baixar o ficheiro inteiro: antes o bot
+    # baixava a musica toda (HLS fragmento a fragmento) e ficava
+    # "a procurar" infinitamente. Agora so pega o URL do audio
+    # e o FFmpeg toca em streaming, comeca em segundos.
     "format": "bestaudio/best",
-    "outtmpl": os.path.join(tempfile.gettempdir(), "muse-musica-%(id)s.%(ext)s"),
     "restrictfilenames": True,
     "noplaylist": False,
     "nocheckcertificate": True,
@@ -69,11 +72,8 @@ YTDL_OPTS = {
     "no_warnings": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
-    "postprocessors": [{
-        "key": "FFmpegExtractAudio",
-        "preferredcodec": "mp3",
-        "preferredquality": "192",
-    }],
+    "socket_timeout": 15,
+    "retries": 2,
     # Sem player_client fixo: o yt-dlp 2026.12.06 ja ajustou os
     # clientes padrao, e fixar clientes velhos quebra a extracao
     # (erro new_player_ytcfg com tv_embedded, por exemplo).
@@ -178,7 +178,7 @@ def _ytdl_opts():
 
 
 async def _fetch_track(query: str, requester: str) -> dict:
-    """Pesquisa / extrai uma musica e descarrega o audio para um ficheiro temp."""
+    """Pesquisa / extrai uma musica e devolve o URL do audio em streaming."""
     search = _resolve_query(query)
     # Se nao for URL, pesquisa no YouTube
     if not search.startswith(("http://", "https://")):
@@ -189,7 +189,8 @@ async def _fetch_track(query: str, requester: str) -> dict:
         # Tenta primeiro com os clientes padrao do yt-dlp atual;
         # se o YouTube bloquear, tenta so Android, depois so iOS.
         # Nao usar tv_embedded: quebra com new_player_ytcfg.
-        attempts = [None, ["android"], ["ios"]]
+        # So o primeiro cliente para SoundCloud (nao e YouTube).
+        attempts = [None] if "soundcloud" in target or target.startswith("scsearch") else [None, ["android"], ["ios"]]
         last_exc = None
         for client in attempts:
             opts = _ytdl_opts()
@@ -197,53 +198,51 @@ async def _fetch_track(query: str, requester: str) -> dict:
                 opts["extractor_args"] = {"youtube": {"player_client": client}}
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    return ydl.extract_info(target, download=True)
+                    return ydl.extract_info(target, download=False)
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 log.warning("Falhou com player_client=%s: %s", client, exc)
         raise last_exc
 
-    try:
-        # Nome de musica: SoundCloud primeiro, porque o SoundCloud
-        # nao bloqueia IP de datacenter como o YouTube bloqueia.
-        # Link direto: tenta o link primeiro, depois o SoundCloud.
-        if search.startswith(("http://", "https://")):
-            targets = [search]
-        else:
-            name = search[len("ytsearch1:"):] if search.startswith("ytsearch1:") else search
-            targets = [f"scsearch1:{name}", f"ytsearch1:{name}"]
-        last_exc = None
-        info = None
-        for target in targets:
-            try:
-                info = await loop.run_in_executor(None, _extract, target)
-                break
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                log.warning("Falhou %s: %s", target, exc)
-        if info is None:
-            raise last_exc
-    except Exception:
-        raise
+    # Nome de musica: SoundCloud primeiro, porque o SoundCloud
+    # nao bloqueia IP de datacenter como o YouTube bloqueia.
+    # Link direto: tenta o link primeiro, depois o SoundCloud.
+    if search.startswith(("http://", "https://")):
+        targets = [search]
+    else:
+        name = search[len("ytsearch1:"):] if search.startswith("ytsearch1:") else search
+        targets = [f"scsearch1:{name}", f"ytsearch1:{name}"]
+    last_exc = None
+    info = None
+    for target in targets:
+        try:
+            # 45s por fonte: se travar, passa para a proxima em vez
+            # de ficar "a procurar" infinitamente.
+            info = await asyncio.wait_for(loop.run_in_executor(None, _extract, target), timeout=45)
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            log.warning("Falhou %s: %s", target, exc)
+    if info is None:
+        raise last_exc
     # Playlist: pega so a primeira entrada
     if info.get("_type") == "playlist" and info.get("entries"):
         info = next((e for e in info["entries"] if e), info)
-    # O ficheiro descarregado e o mp3 pos-processado
-    filename = info.get("requested_downloads", [{}])[0].get("filepath") if info.get("requested_downloads") else None
-    if not filename:
-        # yt-dlp < versao com requested_downloads: procura pelo id
-        vid = info.get("id", "")
-        for ext in ("mp3", "m4a", "webm", "opus"):
-            cand = os.path.join(tempfile.gettempdir(), f"muse-musica-{vid}.{ext}")
-            if os.path.exists(cand):
-                filename = cand
-                break
+    # URL do audio em streaming (sem baixar o ficheiro)
+    stream_url = info.get("url")
+    if not stream_url and info.get("formats"):
+        audio_formats = [f for f in info["formats"] if f.get("url") and f.get("acodec") not in (None, "none")]
+        if audio_formats:
+            stream_url = audio_formats[-1]["url"]
+    if not stream_url:
+        raise RuntimeError("Nao encontrei o URL do audio para tocar em streaming.")
     return {
         "title": info.get("title", "Sem titulo"),
         "webpage_url": info.get("webpage_url", search),
         "duration": info.get("duration"),
         "requester": requester,
-        "file": filename,
+        "url": stream_url,
+        "file": None,
     }
 
 
@@ -255,9 +254,10 @@ def _play_next(ctx):
         return
     track = _queues[guild_id].popleft()
     _now[guild_id] = track
-    # FFmpegOpusAudio: o ffmpeg converte o mp3 para Opus, nao precisa
-    # da libopus do Python, so do ffmpeg no sistema.
-    source = discord.FFmpegOpusAudio(track["file"], before_options="-nostdin", options="-vn") if track.get("file") else None
+    # Streaming: o FFmpeg toca direto do URL do audio, sem baixar
+    # o ficheiro. Compat: ficheiro local antigo ainda funciona.
+    src = track.get("url") or track.get("file")
+    source = discord.FFmpegOpusAudio(src, **FFMPEG_OPTS) if src else None
     if source is None:
         _play_next(ctx)
         return
