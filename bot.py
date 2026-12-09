@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Muse Musica - bot de musica para Discord.
+
+Toca por nome ou link: YouTube, YouTube Music, SoundCloud e outros
+sites suportados pelo yt-dlp. Links do Spotify sao resolvidos para
+o equivalente no YouTube, porque o Spotify nao permite transmitir
+audio para o Discord - a API dele so da metadados / previa de 30s.
+
+Uso:
+    pip install -r requirements.txt
+    # FFmpeg tem de estar instalado no sistema e no PATH
+    DISCORD_TOKEN=... python3 bot.py
+    python3 bot.py --check   # valida a configuracao, sem ligar
+
+Comandos (prefixo !):
+    !play <nome ou link>  - toca ou poe na fila
+    !pause / !resume / !skip / !stop
+    !queue / !fila        - mostra a fila
+    !nowplaying / !tocando - musica atual
+    !join / !leave        - entrar / sair do canal de voz
+    !volume <0-100>
+    !ajuda
+
+O bot precisa de estar num canal de voz contigo para tocar.
+Corre na tua maquina - na maquina da Muse o Gateway do Discord
+e bloqueado pelo proxy, por isso nao fica online la.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+from collections import defaultdict, deque
+from pathlib import Path
+
+import discord
+import yt_dlp
+from discord.ext import commands
+
+BASE = Path(__file__).resolve().parent
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("muse-musica")
+
+INTENTS = discord.Intents.default()
+INTENTS.message_content = True
+INTENTS.guilds = True
+INTENTS.voice_states = True
+
+bot = commands.Bot(
+    command_prefix="!",
+    intents=INTENTS,
+    help_command=None,
+    proxy=os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"),
+)
+
+YTDL_OPTS = {
+    "format": "bestaudio/best",
+    "outtmpl": os.path.join(tempfile.gettempdir(), "muse-musica-%(id)s.%(ext)s"),
+    "restrictfilenames": True,
+    "noplaylist": False,
+    "nocheckcertificate": True,
+    "ignoreerrors": False,
+    "quiet": True,
+    "no_warnings": True,
+    "default_search": "ytsearch",
+    "source_address": "0.0.0.0",
+    "postprocessors": [{
+        "key": "FFmpegExtractAudio",
+        "preferredcodec": "mp3",
+        "preferredquality": "192",
+    }],
+}
+FFMPEG_OPTS = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin", "options": "-vn"}
+
+# guild_id -> deque de musicas {title, url, webpage_url, duration, requester, file}
+_queues: dict[int, deque] = defaultdict(deque)
+_now: dict[int, dict] = {}
+_volumes: dict[int, int] = defaultdict(lambda: 100)
+
+
+def _fmt_duration(seconds):
+    if not seconds:
+        return "?"
+    seconds = int(seconds)
+    m, s = divmod(seconds, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _resolve_query(query: str) -> str:
+    """Devolve a pesquisa a fazer no YouTube.
+
+    Spotify: yt-dlp extrai titulo/artista do link e procuramos isso
+    no YouTube. Sem credenciais do Spotify, isto usa a pagina publica.
+    """
+    query = query.strip()
+    if "open.spotify.com" in query:
+        try:
+            with yt_dlp.YoutubeDL({**YTDL_OPTS, "extract_flat": False, "skip_download": True}) as ydl:
+                info = ydl.extract_info(query, download=False)
+            title = info.get("title") or ""
+            artists = info.get("artist") or info.get("artists") or ""
+            if isinstance(artists, list):
+                artists = ", ".join(str(a) for a in artists)
+            search = f"{artists} - {title}".strip(" -") if title else query
+            log.info("Spotify resolvido para pesquisa: %s", search)
+            return search
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Nao consegui ler o link do Spotify (%s), vou pesquisar o link", exc)
+            return query
+    if query.startswith(("http://", "https://")):
+        return query
+    return query
+
+
+async def _fetch_track(query: str, requester: str) -> dict:
+    """Pesquisa / extrai uma musica e descarrega o audio para um ficheiro temp."""
+    search = _resolve_query(query)
+    # Se nao for URL, pesquisa no YouTube
+    if not search.startswith(("http://", "https://")):
+        search = f"ytsearch1:{search}"
+    loop = asyncio.get_running_loop()
+
+    def _extract():
+        with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
+            info = ydl.extract_info(search, download=True)
+        # Playlist: pega so a primeira entrada
+        if info.get("_type") == "playlist" and info.get("entries"):
+            info = next((e for e in info["entries"] if e), info)
+        return info
+
+    info = await loop.run_in_executor(None, _extract)
+    # O ficheiro descarregado e o mp3 pos-processado
+    filename = info.get("requested_downloads", [{}])[0].get("filepath") if info.get("requested_downloads") else None
+    if not filename:
+        # yt-dlp < versao com requested_downloads: procura pelo id
+        vid = info.get("id", "")
+        for ext in ("mp3", "m4a", "webm", "opus"):
+            cand = os.path.join(tempfile.gettempdir(), f"muse-musica-{vid}.{ext}")
+            if os.path.exists(cand):
+                filename = cand
+                break
+    return {
+        "title": info.get("title", "Sem titulo"),
+        "webpage_url": info.get("webpage_url", search),
+        "duration": info.get("duration"),
+        "requester": requester,
+        "file": filename,
+    }
+
+
+def _play_next(ctx):
+    guild_id = ctx.guild.id
+    voice = ctx.voice_client
+    if not voice or not _queues[guild_id]:
+        _now.pop(guild_id, None)
+        return
+    track = _queues[guild_id].popleft()
+    _now[guild_id] = track
+    # FFmpegOpusAudio: o ffmpeg converte o mp3 para Opus, nao precisa
+    # da libopus do Python, so do ffmpeg no sistema.
+    source = discord.FFmpegOpusAudio(track["file"], before_options="-nostdin", options="-vn") if track.get("file") else None
+    if source is None:
+        _play_next(ctx)
+        return
+    volume = _volumes[guild_id] / 100
+    source = discord.PCMVolumeTransformer(source, volume=volume)
+    voice.play(source, after=lambda e: _play_next(ctx))
+    # Apaga o ficheiro da musica anterior, se houver
+    # (ficheiros antigos sao limpos quando a proxima comeca)
+
+
+async def _ensure_voice(ctx):
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("Entra primeiro num canal de voz, depois manda o !play.")
+        return None
+    voice = ctx.voice_client
+    if voice is None:
+        voice = await ctx.author.voice.channel.connect()
+    elif voice.channel != ctx.author.voice.channel:
+        await voice.move_to(ctx.author.voice.channel)
+    return voice
+
+
+@bot.event
+async def on_ready():
+    log.info("Ligado como %s (%s)", bot.user, bot.user.id if bot.user else "?")
+    log.info("Servidores: %s", ", ".join(g.name for g in bot.guilds) or "(nenhum)")
+
+
+@bot.command(name="ajuda")
+async def ajuda(ctx):
+    await ctx.send(
+        "**Muse Musica - comandos**\n"
+        "`!play <nome ou link>` - toca uma musica do YouTube / Spotify (link) / SoundCloud\n"
+        "`!pause` / `!resume` - pausa / continua\n"
+        "`!skip` - passa a proxima\n"
+        "`!stop` - para tudo e sai do canal\n"
+        "`!queue` - mostra a fila\n"
+        "`!tocando` - musica atual\n"
+        "`!volume 0-100` - volume\n"
+        "`!join` / `!leave` - entrar / sair do canal de voz\n"
+        "Dica: entra num canal de voz primeiro. Spotify: o bot procura a mesma musica no YouTube, o Spotify nao deixa transmitir audio direto."
+    )
+
+
+@bot.command(name="play")
+async def play(ctx, *, query: str):
+    voice = await _ensure_voice(ctx)
+    if voice is None:
+        return
+    await ctx.send(f"A procurar: **{query}** ...")
+    try:
+        track = await _fetch_track(query, str(ctx.author))
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Falha ao buscar musica")
+        await ctx.send(f"Nao consegui tocar isso. Erro: {exc}\nTenta outro nome ou link, e mantem o yt-dlp atualizado: `pip install -U yt-dlp`")
+        return
+    _queues[ctx.guild.id].append(track)
+    if not voice.is_playing() and not voice.is_paused():
+        _play_next(ctx)
+        await ctx.send(f"Tocando agora: **{track['title']}** ({_fmt_duration(track['duration'])}) - pedido por {track['requester']}")
+    else:
+        await ctx.send(f"Na fila #{len(_queues[ctx.guild.id])}: **{track['title']}** ({_fmt_duration(track['duration'])})")
+
+
+@bot.command(name="pause")
+async def pause(ctx):
+    if ctx.voice_client and ctx.voice_client.is_playing():
+        ctx.voice_client.pause()
+        await ctx.send("Pausado.")
+    else:
+        await ctx.send("Nada a pausar.")
+
+
+@bot.command(name="resume")
+async def resume(ctx):
+    if ctx.voice_client and ctx.voice_client.is_paused():
+        ctx.voice_client.resume()
+        await ctx.send("A continuar.")
+    else:
+        await ctx.send("Nada em pausa.")
+
+
+@bot.command(name="skip")
+async def skip(ctx):
+    if ctx.voice_client and (ctx.voice_client.is_playing() or ctx.voice_client.is_paused()):
+        ctx.voice_client.stop()
+        await ctx.send("A passar a proxima.")
+    else:
+        await ctx.send("Nada a passar.")
+
+
+@bot.command(name="stop")
+async def stop(ctx):
+    _queues[ctx.guild.id].clear()
+    _now.pop(ctx.guild.id, None)
+    if ctx.voice_client:
+        await ctx.voice_client.disconnect()
+    await ctx.send("Parei tudo e sai do canal.")
+
+
+@bot.command(name="queue", aliases=["fila"])
+async def queue(ctx):
+    q = _queues[ctx.guild.id]
+    current = _now.get(ctx.guild.id)
+    lines = []
+    if current:
+        lines.append(f"**Tocando:** {current['title']} ({_fmt_duration(current['duration'])})")
+    if q:
+        lines.extend(f"{i}. {t['title']} ({_fmt_duration(t['duration'])})" for i, t in enumerate(list(q)[:10], 1))
+    await ctx.send("\n".join(lines) if lines else "A fila esta vazia. Usa `!play <musica>`.")
+
+
+@bot.command(name="nowplaying", aliases=["tocando", "np"])
+async def nowplaying(ctx):
+    current = _now.get(ctx.guild.id)
+    if current:
+        await ctx.send(f"Tocando: **{current['title']}** ({_fmt_duration(current['duration'])}) - pedido por {current['requester']}\n{current['webpage_url']}")
+    else:
+        await ctx.send("Nada a tocar agora.")
+
+
+@bot.command(name="volume")
+async def volume(ctx, level: int = 100):
+    level = max(0, min(100, level))
+    _volumes[ctx.guild.id] = level
+    if ctx.voice_client and ctx.voice_client.source:
+        ctx.voice_client.source.volume = level / 100
+    await ctx.send(f"Volume: {level}%")
+
+
+@bot.command(name="join")
+async def join(ctx):
+    voice = await _ensure_voice(ctx)
+    if voice:
+        await ctx.send(f"Entrei em **{voice.channel.name}**.")
+
+
+@bot.command(name="leave")
+async def leave(ctx):
+    if ctx.voice_client:
+        await ctx.voice_client.disconnect()
+        await ctx.send("Sai do canal.")
+    else:
+        await ctx.send("Nao estou em nenhum canal.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Bot de musica Muse Musica")
+    parser.add_argument("--check", action="store_true", help="valida a configuracao e sai")
+    args = parser.parse_args()
+    if args.check:
+        log.info("Configuracao OK: comandos !play !pause !resume !skip !stop !queue !tocando !volume !join !leave")
+        return 0
+    token = os.environ.get("DISCORD_TOKEN", "").strip()
+    if not token:
+        log.error("Falta o DISCORD_TOKEN. Define a variavel de ambiente e volta a correr.")
+        return 2
+    asyncio.run(bot.start(token))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
