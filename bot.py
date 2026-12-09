@@ -252,7 +252,7 @@ async def _fetch_track(query: str, requester: str) -> dict:
             # o primeiro pode ser DRM / indisponivel (ex: "evidencia"
             # devolve primeiro um faixa DRM que o yt-dlp rejeita).
             if target.startswith("scsearch") and info.get("_type") == "playlist":
-                entries = [e for e in (info.get("entries") or []) if e]
+                entries = [e for e in (info.get("entries") or []) if e][:3]
                 if not entries:
                     raise RuntimeError("SoundCloud nao devolveu resultados.")
                 info = None
@@ -261,7 +261,7 @@ async def _fetch_track(query: str, requester: str) -> dict:
                     if not entry_url:
                         continue
                     try:
-                        info = await asyncio.wait_for(loop.run_in_executor(None, _extract, entry_url), timeout=25)
+                        info = await asyncio.wait_for(loop.run_in_executor(None, _extract, entry_url), timeout=15)
                         break
                     except Exception as exc:  # noqa: BLE001
                         last_exc = exc
@@ -358,7 +358,8 @@ async def play(ctx, *, query: str):
         return
     await ctx.send(f"A procurar: **{query}** ...")
     try:
-        track = await _fetch_track(query, str(ctx.author))
+        # Limite total de 75s: nunca fica "a procurar" para sempre.
+        track = await asyncio.wait_for(_fetch_track(query, str(ctx.author)), timeout=75)
     except Exception as exc:  # noqa: BLE001
         log.exception("Falha ao buscar musica")
         await ctx.send(f"Nao consegui tocar isso. Erro: {exc}\nTenta outro nome ou link, e mantem o yt-dlp atualizado: `pip install -U yt-dlp`")
