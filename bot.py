@@ -121,6 +121,24 @@ def _resolve_query(query: str) -> str:
     return query
 
 
+def _ytdl_opts():
+    """Opcoes do yt-dlp, com cookies do YouTube se existirem.
+
+    Se a variavel YOUTUBE_COOKIES tiver o conteudo de um
+    cookies.txt do YouTube, o yt-dlp usa-o e o YouTube deixa
+    de bloquear o IP do Railway como bot. Nunca por no GitHub,
+    so como variavel de ambiente no Railway.
+    """
+    opts = dict(YTDL_OPTS)
+    cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    if cookies:
+        path = os.path.join(tempfile.gettempdir(), "youtube_cookies.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(cookies)
+        opts["cookiefile"] = path
+    return opts
+
+
 async def _fetch_track(query: str, requester: str) -> dict:
     """Pesquisa / extrai uma musica e descarrega o audio para um ficheiro temp."""
     search = _resolve_query(query)
@@ -129,25 +147,34 @@ async def _fetch_track(query: str, requester: str) -> dict:
         search = f"ytsearch1:{search}"
     loop = asyncio.get_running_loop()
 
-    def _extract():
+    def _extract(target: str):
         # Tenta primeiro com os clientes padrao do yt-dlp atual;
         # se o YouTube bloquear, tenta so Android, depois so iOS.
         # Nao usar tv_embedded: quebra com new_player_ytcfg.
         attempts = [None, ["android"], ["ios"]]
         last_exc = None
         for client in attempts:
-            opts = dict(YTDL_OPTS)
+            opts = _ytdl_opts()
             if client:
                 opts["extractor_args"] = {"youtube": {"player_client": client}}
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    return ydl.extract_info(search, download=True)
+                    return ydl.extract_info(target, download=True)
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 log.warning("Falhou com player_client=%s: %s", client, exc)
         raise last_exc
 
-    info = await loop.run_in_executor(None, _extract)
+    try:
+        info = await loop.run_in_executor(None, _extract, search)
+    except Exception as exc:  # noqa: BLE001
+        # YouTube bloqueou o IP do Railway como bot: tenta o SoundCloud,
+        # que nao pede login e costuma ter a mesma musica.
+        if search.startswith(("http://", "https://")):
+            raise
+        log.warning("YouTube falhou (%s), a tentar SoundCloud: %s", exc, query)
+        sc_search = f"scsearch1:{query.strip()}"
+        info = await loop.run_in_executor(None, _extract, sc_search)
     # Playlist: pega so a primeira entrada
     if info.get("_type") == "playlist" and info.get("entries"):
         info = next((e for e in info["entries"] if e), info)
