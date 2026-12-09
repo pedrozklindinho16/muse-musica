@@ -95,6 +95,38 @@ def _fmt_duration(seconds):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+def _resolve_deezer(query: str) -> str | None:
+    """Link do Deezer -> "artista - titulo" pela API publica do Deezer.
+
+    O Deezer sozinho nao da o audio completo sem conta (a API
+    publica so devolve previa de 30s). Por isso os bots "pelo
+    Deezer" usam o Deezer so para achar o nome da musica e
+    tocam o audio pelo SoundCloud/YouTube. E o que fazemos aqui.
+    """
+    try:
+        import urllib.request
+
+        m = re.search(r"deezer\.com/(?:\w+/)?(?:track|album|playlist)/(\d+)", query)
+        if not m:
+            return None
+        kind = "track" if "/track/" in query else "album" if "/album/" in query else None
+        if kind is None:
+            return None
+        with urllib.request.urlopen(f"https://api.deezer.com/{kind}/{m.group(1)}", timeout=10) as r:
+            data = json.load(r)
+        if kind == "track":
+            artist = data.get("artist", {}).get("name", "")
+            title = data.get("title", "")
+        else:
+            artist = data.get("artist", {}).get("name", "")
+            title = data.get("title", "")
+        name = f"{artist} - {title}".strip(" -")
+        return name or None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Nao consegui ler o link do Deezer (%s)", exc)
+        return None
+
+
 def _resolve_query(query: str) -> str:
     """Devolve a pesquisa a fazer no YouTube.
 
@@ -102,6 +134,12 @@ def _resolve_query(query: str) -> str:
     no YouTube. Sem credenciais do Spotify, isto usa a pagina publica.
     """
     query = query.strip()
+    if "deezer.com" in query or "link.deezer.com" in query:
+        name = _resolve_deezer(query)
+        if name:
+            log.info("Deezer resolvido para pesquisa: %s", name)
+            return name
+        return query
     if "open.spotify.com" in query:
         try:
             with yt_dlp.YoutubeDL({**YTDL_OPTS, "extract_flat": False, "skip_download": True}) as ydl:
@@ -166,15 +204,27 @@ async def _fetch_track(query: str, requester: str) -> dict:
         raise last_exc
 
     try:
-        info = await loop.run_in_executor(None, _extract, search)
-    except Exception as exc:  # noqa: BLE001
-        # YouTube bloqueou o IP do Railway como bot: tenta o SoundCloud,
-        # que nao pede login e costuma ter a mesma musica.
+        # Nome de musica: SoundCloud primeiro, porque o SoundCloud
+        # nao bloqueia IP de datacenter como o YouTube bloqueia.
+        # Link direto: tenta o link primeiro, depois o SoundCloud.
         if search.startswith(("http://", "https://")):
-            raise
-        log.warning("YouTube falhou (%s), a tentar SoundCloud: %s", exc, query)
-        sc_search = f"scsearch1:{query.strip()}"
-        info = await loop.run_in_executor(None, _extract, sc_search)
+            targets = [search]
+        else:
+            name = search[len("ytsearch1:"):] if search.startswith("ytsearch1:") else search
+            targets = [f"scsearch1:{name}", f"ytsearch1:{name}"]
+        last_exc = None
+        info = None
+        for target in targets:
+            try:
+                info = await loop.run_in_executor(None, _extract, target)
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                log.warning("Falhou %s: %s", target, exc)
+        if info is None:
+            raise last_exc
+    except Exception:
+        raise
     # Playlist: pega so a primeira entrada
     if info.get("_type") == "playlist" and info.get("entries"):
         info = next((e for e in info["entries"] if e), info)
@@ -240,7 +290,7 @@ async def on_ready():
 async def ajuda(ctx):
     await ctx.send(
         "**Muse Musica - comandos**\n"
-        "`!play <nome ou link>` - toca uma musica do YouTube / Spotify (link) / SoundCloud\n"
+        "`!play <nome ou link>` - toca pelo SoundCloud primeiro, YouTube depois; aceita link do Deezer / Spotify\n"
         "`!pause` / `!resume` - pausa / continua\n"
         "`!skip` - passa a proxima\n"
         "`!stop` - para tudo e sai do canal\n"
