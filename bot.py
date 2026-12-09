@@ -177,6 +177,25 @@ def _ytdl_opts():
     return opts
 
 
+def _youtube_title(url: str) -> str | None:
+    """Titulo de um video do YouTube pela oEmbed (sem login, sem yt-dlp)."""
+    try:
+        import urllib.parse
+        import urllib.request
+
+        oembed = "https://www.youtube.com/oembed?url=" + urllib.parse.quote(url, safe="") + "&format=json"
+        with urllib.request.urlopen(oembed, timeout=10) as r:
+            data = json.load(r)
+        title = data.get("title", "")
+        author = data.get("author_name", "")
+        if author and title.startswith(author):
+            return title or None
+        return f"{author} - {title}".strip(" -") or None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Nao consegui o titulo do YouTube (%s)", exc)
+        return None
+
+
 async def _fetch_track(query: str, requester: str) -> dict:
     """Pesquisa / extrai uma musica e devolve o URL do audio em streaming."""
     search = _resolve_query(query)
@@ -196,6 +215,11 @@ async def _fetch_track(query: str, requester: str) -> dict:
             opts = _ytdl_opts()
             if client:
                 opts["extractor_args"] = {"youtube": {"player_client": client}}
+            # Busca no SoundCloud: so a lista (flat), sem extrair cada
+            # faixa ja na busca, porque uma faixa DRM na lista faz
+            # a busca inteira falhar. Cada faixa e extraida depois.
+            if target.startswith("scsearch"):
+                opts["extract_flat"] = True
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     return ydl.extract_info(target, download=False)
@@ -206,12 +230,17 @@ async def _fetch_track(query: str, requester: str) -> dict:
 
     # Nome de musica: SoundCloud primeiro, porque o SoundCloud
     # nao bloqueia IP de datacenter como o YouTube bloqueia.
-    # Link direto: tenta o link primeiro, depois o SoundCloud.
+    # Link direto do YouTube: pega o titulo pela oEmbed (sem login)
+    # e procura no SoundCloud por esse nome.
     if search.startswith(("http://", "https://")):
-        targets = [search]
+        if "youtube.com" in search or "youtu.be" in search:
+            name = _youtube_title(search)
+            targets = [f"scsearch5:{name}", search] if name else [search]
+        else:
+            targets = [search]
     else:
         name = search[len("ytsearch1:"):] if search.startswith("ytsearch1:") else search
-        targets = [f"scsearch1:{name}", f"ytsearch1:{name}"]
+        targets = [f"scsearch5:{name}", f"ytsearch1:{name}"]
     last_exc = None
     info = None
     for target in targets:
@@ -219,6 +248,26 @@ async def _fetch_track(query: str, requester: str) -> dict:
             # 45s por fonte: se travar, passa para a proxima em vez
             # de ficar "a procurar" infinitamente.
             info = await asyncio.wait_for(loop.run_in_executor(None, _extract, target), timeout=45)
+            # SoundCloud: busca 5 resultados e tenta um a um, porque
+            # o primeiro pode ser DRM / indisponivel (ex: "evidencia"
+            # devolve primeiro um faixa DRM que o yt-dlp rejeita).
+            if target.startswith("scsearch") and info.get("_type") == "playlist":
+                entries = [e for e in (info.get("entries") or []) if e]
+                if not entries:
+                    raise RuntimeError("SoundCloud nao devolveu resultados.")
+                info = None
+                for entry in entries:
+                    entry_url = entry.get("webpage_url") or entry.get("url")
+                    if not entry_url:
+                        continue
+                    try:
+                        info = await asyncio.wait_for(loop.run_in_executor(None, _extract, entry_url), timeout=25)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                        log.warning("SoundCloud: pulei %s (%s)", entry_url, exc)
+                if info is None:
+                    continue
             break
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
