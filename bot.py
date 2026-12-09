@@ -302,19 +302,31 @@ def _play_next(ctx):
         _now.pop(guild_id, None)
         return
     track = _queues[guild_id].popleft()
-    _now[guild_id] = track
-    # Streaming: o FFmpeg toca direto do URL do audio, sem baixar
-    # o ficheiro. Compat: ficheiro local antigo ainda funciona.
+    # FFmpegPCMAudio (PCM) + PCMVolumeTransformer: o FFmpegOpusAudio
+    # devolve audio ja em Opus e o PCMVolumeTransformer rejeita-o
+    # ("AudioSource must not be Opus encoded") - era esse o crash
+    # silencioso que deixava o !play parado em "A procurar...":
+    # a busca achava a musica em segundos, mas tocar rebentava
+    # sem nenhuma mensagem no Discord.
     src = track.get("url") or track.get("file")
-    source = discord.FFmpegOpusAudio(src, **FFMPEG_OPTS) if src else None
-    if source is None:
-        _play_next(ctx)
+    try:
+        source = discord.FFmpegPCMAudio(src, **FFMPEG_OPTS) if src else None
+        if source is None:
+            _play_next(ctx)
+            return
+        volume = _volumes[guild_id] / 100
+        source = discord.PCMVolumeTransformer(source, volume=volume)
+        voice.play(source, after=lambda e: _play_next(ctx))
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Falha ao tocar %s", track.get("title"))
+        _now.pop(guild_id, None)
+        # Avisa no canal em vez de falhar em silencio
+        try:
+            asyncio.get_running_loop().create_task(ctx.send(f"Nao consegui tocar **{track.get('title')}**. Erro ao iniciar o audio: {exc}"))
+        except Exception:  # noqa: BLE001
+            pass
         return
-    volume = _volumes[guild_id] / 100
-    source = discord.PCMVolumeTransformer(source, volume=volume)
-    voice.play(source, after=lambda e: _play_next(ctx))
-    # Apaga o ficheiro da musica anterior, se houver
-    # (ficheiros antigos sao limpos quando a proxima comeca)
+    _now[guild_id] = track
 
 
 async def _ensure_voice(ctx):
