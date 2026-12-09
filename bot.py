@@ -74,6 +74,9 @@ YTDL_OPTS = {
         "preferredcodec": "mp3",
         "preferredquality": "192",
     }],
+    # O IP de datacenter do Railway e marcado pelo YouTube como bot.
+    # O cliente Android costuma passar sem pedir login/cookies.
+    "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
 }
 FFMPEG_OPTS = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin", "options": "-vn"}
 
@@ -127,14 +130,30 @@ async def _fetch_track(query: str, requester: str) -> dict:
     loop = asyncio.get_running_loop()
 
     def _extract():
-        with yt_dlp.YoutubeDL(YTDL_OPTS) as ydl:
-            info = ydl.extract_info(search, download=True)
-        # Playlist: pega so a primeira entrada
-        if info.get("_type") == "playlist" and info.get("entries"):
-            info = next((e for e in info["entries"] if e), info)
-        return info
+        # Tenta primeiro com o cliente Android; se o YouTube bloquear
+        # com "Sign in to confirm you're not a bot", tenta outros clientes.
+        clients = [
+            ["android", "ios", "web"],
+            ["android_music", "android"],
+            ["tv_embedded", "web"],
+            ["web"],
+        ]
+        last_exc = None
+        for client in clients:
+            opts = dict(YTDL_OPTS)
+            opts["extractor_args"] = {"youtube": {"player_client": client}}
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    return ydl.extract_info(search, download=True)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                log.warning("Falhou com player_client=%s: %s", client, exc)
+        raise last_exc
 
     info = await loop.run_in_executor(None, _extract)
+    # Playlist: pega so a primeira entrada
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next((e for e in info["entries"] if e), info)
     # O ficheiro descarregado e o mp3 pos-processado
     filename = info.get("requested_downloads", [{}])[0].get("filepath") if info.get("requested_downloads") else None
     if not filename:
